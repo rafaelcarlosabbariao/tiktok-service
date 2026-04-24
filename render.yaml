@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: tiktok-service
+    runtime: docker
+    plan: free
+    dockerfilePath: ./Dockerfile
+    envVars:
+      - key: MS_TOKEN
+        sync: false
+    healthCheckPath: /health
