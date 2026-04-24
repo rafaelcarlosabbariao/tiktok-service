@@ -1,38 +1,80 @@
+import asyncio
+import logging
 import os
 import re
 from collections import defaultdict
-from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException, Query
 from TikTokApi import TikTokApi
 
+logging.basicConfig(level=logging.INFO)
+log = logging.getLogger("tiktok-service")
+
 MS_TOKEN = os.environ.get("MS_TOKEN", "")
 HASHTAG_RE = re.compile(r"#[\wÀ-￿]+")
 
-api: TikTokApi | None = None
+app = FastAPI()
+
+_api: TikTokApi | None = None
+_api_lock = asyncio.Lock()
+_last_error: str = ""
 
 
-@asynccontextmanager
-async def lifespan(_app: FastAPI):
-    global api
-    api = TikTokApi()
-    await api.create_sessions(
-        ms_tokens=[MS_TOKEN] if MS_TOKEN else None,
-        num_sessions=1,
-        sleep_after=3,
-        headless=True,
-    )
-    yield
-    if api:
-        await api.close_sessions()
-
-
-app = FastAPI(lifespan=lifespan)
+async def get_api() -> TikTokApi:
+    """Lazy singleton: first caller pays the cold start, subsequent callers reuse."""
+    global _api, _last_error
+    if _api is not None:
+        return _api
+    async with _api_lock:
+        if _api is not None:
+            return _api
+        log.info("creating TikTokApi session (ms_token_set=%s)", bool(MS_TOKEN))
+        api = TikTokApi()
+        try:
+            await api.create_sessions(
+                ms_tokens=[MS_TOKEN] if MS_TOKEN else None,
+                num_sessions=1,
+                sleep_after=3,
+                headless=True,
+                browser="chromium",
+            )
+        except Exception as e:
+            _last_error = f"create_sessions: {e}"
+            log.exception("create_sessions failed")
+            try:
+                await api.close_sessions()
+            except Exception:
+                pass
+            raise HTTPException(503, _last_error)
+        _api = api
+        _last_error = ""
+        log.info("TikTokApi session ready")
+        return _api
 
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "ms_token_set": bool(MS_TOKEN)}
+    return {
+        "ok": True,
+        "ms_token_set": bool(MS_TOKEN),
+        "session_ready": _api is not None,
+        "last_error": _last_error,
+    }
+
+
+@app.post("/reset")
+async def reset():
+    """Force re-init on next call. Useful if msToken rotates or session wedges."""
+    global _api, _last_error
+    async with _api_lock:
+        if _api is not None:
+            try:
+                await _api.close_sessions()
+            except Exception:
+                pass
+        _api = None
+        _last_error = ""
+    return {"ok": True}
 
 
 @app.get("/trending")
@@ -40,8 +82,7 @@ async def trending(
     country: str = Query("US"),
     count: int = Query(60, ge=1, le=100),
 ):
-    if not api:
-        raise HTTPException(503, "api not ready")
+    api = await get_api()
     tag_counts: dict[str, int] = defaultdict(int)
     tag_views: dict[str, int] = defaultdict(int)
     sounds: dict[tuple[str, str], dict] = {}
@@ -73,6 +114,7 @@ async def trending(
                 prev["count"] += 1
                 prev["total_views"] += views
     except Exception as e:
+        log.exception("trending failed")
         raise HTTPException(502, f"tiktok-api error: {e}")
 
     hashtags = [
